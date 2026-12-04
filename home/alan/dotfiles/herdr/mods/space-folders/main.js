@@ -12,7 +12,7 @@
 // machine's name or the folder one of its spaces works in.
 
 import { View, div, svg } from "gpui-kit";
-import { v_flex, h_flex, InputState, Input } from "gpui-base";
+import { v_flex, h_flex, InputState, Input, ScrollHandle } from "gpui-base";
 import { spaces, agents, machines, panes, run, openOverlay, closeOverlay, props, exec, hc, theme, shared, setShared, watchFolder, window, layout, pickFolder, home, nextCommand, checking, focused } from "herdr";
 
 // A machine's folders live in a file in its home, so every screen showing its
@@ -206,6 +206,7 @@ const lastPart = (p) => {
 
 export default class Spaces extends View {
   init(_props, cx) {
+    this.scroll = ScrollHandle.new(); // without a handle the list has no id to keep its position under, and the wheel stops short of the end
     // As an overlay of the sidebar: a folder's menu, or the dialog editing one.
     const { folderMenu, edit, machine = null, fresh = false, overlay } = props() ?? {};
     if (folderMenu) { this.folderMenu = { id: folderMenu, machine, overlay }; return; }
@@ -234,7 +235,8 @@ export default class Spaces extends View {
     this.overFolder = null;
     this.moving = null; // a folder being dragged: { machine, id, index }
     this.overMove = null;
-    this.git = {}; // where() -> { name, branch, ahead, behind, repo, linked }, null: not a repo
+    // What each place showed last time, so a reload or a folder that went missing doesn't regroup the list.
+    this.git = JSON.parse(localStorage.getItem("git") ?? "{}"); // where() -> { name, branch, ahead, behind, repo, linked }, null: not a repo
     this.pr = {}; // where() -> { branch, at, found: its pull request or null }
     this.noGh = new Set(); // machines where `gh` couldn't start
     this.checked = {}; // where() -> when it was last looked at
@@ -364,6 +366,8 @@ export default class Spaces extends View {
       const used = new Set(Object.values(this.git).filter(Boolean).map((g) => JSON.parse(g.repo)).filter(([on]) => !on).map(([, repo]) => repo));
       for (const repo of this.watching) if (!used.has(repo)) this.watching.delete(repo);
       this.refreshing = false;
+      // Repos only: a folder that wasn't one is asked afresh after a reload.
+      localStorage.setItem("git", JSON.stringify(Object.fromEntries(Object.values(this.at).filter((k) => this.git[k]).map((k) => [k, this.git[k]]))));
       cx.notify();
     });
   }
@@ -379,8 +383,8 @@ export default class Spaces extends View {
       const r = await exec("git", ["--no-optional-locks", "-c", "core.fsmonitor=false", "status", "--porcelain=v2", "--branch"], { cwd, on });
       if (r.code !== 0) {
         // Only git's own "no" is remembered as no repo; anything else is asked again.
-        if (!/not a git repository/i.test(r.stderr)) this.unsure.add(key);
-        this.git[key] = null;
+        if (/not a git repository/i.test(r.stderr)) this.git[key] = null;
+        else { this.unsure.add(key); this.git[key] ??= null; }
         return;
       }
       // The repo's own .git folder names it; a worktree's top differs from it.
@@ -743,6 +747,17 @@ export default class Spaces extends View {
         .child(button("folder-save", "Save", true, () => this.saveFolder())));
   }
 
+  // A space git has no answer for still gets a header like the rest. One in a
+  // Herdr worktree folder that is gone stays under its repo, marked; any other
+  // goes under its folder's name.
+  standIn(w, ps) {
+    const on = w.machine ?? null, p = place(w, ps) ?? "";
+    const tree = p.match(/\/\.herdr\/worktrees\/([^/]+)\/[^/]+\/?$/);
+    const repo = tree && Object.values(this.git).find((g) => g && g.name === tree[1] && JSON.parse(g.repo)[0] === on)?.repo;
+    if (tree) return { name: tree[1], branch: "folder missing", ahead: 0, behind: 0, repo: repo ?? JSON.stringify([on, tree[1]]), linked: true };
+    return { name: p === home() ? "~" : base(p) || w.name, branch: "main", ahead: 0, behind: 0, repo: JSON.stringify([on, p]), linked: false };
+  }
+
   // Spaces in order. A repo is a header with its name and a folder icon, where
   // the first of its spaces is; under it every space working in it, the one on
   // its main checkout first, then its worktrees. Spaces outside git stand alone.
@@ -750,7 +765,7 @@ export default class Spaces extends View {
     const sp = spaces(), ps = panes();
     const ready = (w) => this.shown.has(w.id) || where(w, ps) in this.git || Date.now() - (this.born[w.id] ??= Date.now()) > 1500;
     for (const w of sp) if (!this.shown.has(w.id) && ready(w)) this.shown.add(w.id);
-    const list = sp.map((w, i) => ({ w, i, g: this.git[where(w, ps)] ?? null, pr: this.pr[where(w, ps)]?.found ?? null })).filter((r) => this.shown.has(r.w.id));
+    const list = sp.map((w, i) => ({ w, i, g: this.git[where(w, ps)] ?? this.standIn(w, ps), pr: this.pr[where(w, ps)]?.found ?? null })).filter((r) => this.shown.has(r.w.id));
     const out = [];
     const placed = new Set(); // repos already listed
     for (const r of list) {
@@ -995,7 +1010,7 @@ export default class Spaces extends View {
         .child(h_flex().gap(2)
           .when(!collapsed, el => el.child(button("folder-new", "folder-plus", () => this.newFolder(null))))
           .child(button("space-new", "plus", () => newSpaceIn(null, null)))))
-      .child(v_flex().flex_1().min_h(0).px(8).pb(14).overflow_y_scrollbar().mode("always")
+      .child(v_flex().flex_1().min_h(0).px(8).pb(14).overflow_y_scrollbar().mode("always").track_scroll(this.scroll)
         // Released anywhere but on a space or a folder: out of its folder.
         .on_mouse_up("left", (_e, cx) => {
           if (this.pressed !== null) this.drop(this.pressed, null);
